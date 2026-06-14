@@ -24,6 +24,9 @@ load_dotenv()
 
 # ── Groq client ───────────────────────────────────────────────────────────────
 
+_MODEL = "llama-3.3-70b-versatile"
+
+
 def _get_groq_client():
     """Initialize and return a Groq client using GROQ_API_KEY from .env."""
     api_key = os.environ.get("GROQ_API_KEY")
@@ -69,8 +72,56 @@ def search_listings(
 
     Before writing code, fill in the Tool 1 section of planning.md.
     """
-    # Replace this with your implementation
-    return []
+    listings = load_listings()
+
+    # Keywords from the description (lowercased, common filler words dropped).
+    query_keywords = _keywords(description)
+
+    scored: list[tuple[int, dict]] = []
+    for listing in listings:
+        # Filter by price ceiling (inclusive).
+        if max_price is not None and listing["price"] > max_price:
+            continue
+
+        # Filter by size, case-insensitive substring (e.g. "M" matches "S/M").
+        if size is not None and size.lower() not in listing["size"].lower():
+            continue
+
+        # Score by keyword overlap against the listing's searchable text.
+        listing_keywords = _keywords(
+            " ".join(
+                [
+                    listing["title"],
+                    listing["description"],
+                    listing["category"],
+                    " ".join(listing["style_tags"]),
+                    " ".join(listing["colors"]),
+                    listing["brand"] or "",
+                ]
+            )
+        )
+        score = len(query_keywords & listing_keywords)
+
+        # Drop listings with no relevant overlap.
+        if score > 0:
+            scored.append((score, listing))
+
+    # Sort by score, highest first.
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [listing for _, listing in scored]
+
+
+# Common filler words to ignore when scoring keyword overlap.
+_STOPWORDS = {
+    "a", "an", "and", "the", "for", "with", "in", "of", "to", "or",
+    "some", "any", "looking", "want", "need", "size", "under", "over",
+}
+
+
+def _keywords(text: str) -> set[str]:
+    """Lowercase a string and return its set of meaningful word tokens."""
+    tokens = "".join(c.lower() if c.isalnum() else " " for c in text).split()
+    return {t for t in tokens if t not in _STOPWORDS}
 
 
 # ── Tool 2: suggest_outfit ────────────────────────────────────────────────────
@@ -100,8 +151,59 @@ def suggest_outfit(new_item: dict, wardrobe: dict) -> str:
 
     Before writing code, fill in the Tool 2 section of planning.md.
     """
-    # Replace this with your implementation
-    return ""
+    client = _get_groq_client()
+    item_desc = _describe_item(new_item)
+    items = wardrobe.get("items", [])
+
+    if not items:
+        # Empty wardrobe → general styling advice (no specific pieces to name).
+        prompt = (
+            f"A shopper is considering this secondhand item:\n{item_desc}\n\n"
+            "They haven't told us what's in their closet yet. Suggest how to style "
+            "this piece in general: what kinds of items pair well with it, what vibe "
+            "it suits, and 1-2 example outfit ideas. Keep it friendly and concise."
+        )
+    else:
+        # Non-empty wardrobe → name specific pieces the user already owns.
+        wardrobe_lines = "\n".join(f"- {_describe_wardrobe_item(i)}" for i in items)
+        prompt = (
+            f"A shopper is considering this secondhand item:\n{item_desc}\n\n"
+            f"Here is what's already in their wardrobe:\n{wardrobe_lines}\n\n"
+            "Suggest 1-2 complete outfits that style the new item using specific "
+            "pieces from their wardrobe (refer to them by name). Keep it friendly "
+            "and concise."
+        )
+
+    response = client.chat.completions.create(
+        model=_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.7,
+    )
+    return response.choices[0].message.content
+
+
+def _describe_item(item: dict) -> str:
+    """Format a listing dict into a one-line description for an LLM prompt."""
+    parts = [
+        item.get("title", "item"),
+        f"({item.get('category', 'unknown')})",
+        "— colors: " + ", ".join(item.get("colors", [])),
+        "— style: " + ", ".join(item.get("style_tags", [])),
+    ]
+    if item.get("price") is not None:
+        parts.append(f"— ${item['price']:.2f} on {item.get('platform', 'unknown')}")
+    return " ".join(parts)
+
+
+def _describe_wardrobe_item(item: dict) -> str:
+    """Format a wardrobe item dict (uses 'name', not 'title') for a prompt."""
+    desc = f"{item.get('name', 'item')} ({item.get('category', 'unknown')})"
+    colors = ", ".join(item.get("colors", []))
+    if colors:
+        desc += f", colors: {colors}"
+    if item.get("notes"):
+        desc += f" — {item['notes']}"
+    return desc
 
 
 # ── Tool 3: create_fit_card ───────────────────────────────────────────────────
@@ -133,5 +235,33 @@ def create_fit_card(outfit: str, new_item: dict) -> str:
 
     Before writing code, fill in the Tool 3 section of planning.md.
     """
-    # Replace this with your implementation
-    return ""
+    # 1. Guard against an empty or whitespace-only outfit string.
+    if not outfit or not outfit.strip():
+        return "Can't create a fit card — no outfit was provided. Suggest an outfit first."
+
+    # 2. Build a prompt with the item details and the outfit.
+    title = new_item.get("title", "this piece")
+    price = new_item.get("price")
+    platform = new_item.get("platform", "a resale app")
+    price_str = f"${price:.2f}" if price is not None else "a steal"
+
+    prompt = (
+        f"Write a short, casual Instagram/TikTok OOTD caption for a thrifted find.\n\n"
+        f"Item: {title} — scored for {price_str} on {platform}.\n"
+        f"Outfit: {outfit}\n\n"
+        "Guidelines:\n"
+        "- 2-4 sentences, casual and authentic (like a real OOTD post, not a product listing).\n"
+        f"- Mention the item name, the price ({price_str}), and the platform ({platform}) "
+        "naturally, once each.\n"
+        "- Capture the outfit's vibe in specific terms.\n"
+        "- No hashtags unless they feel natural. Just return the caption text."
+    )
+
+    # 3. Call the LLM with a higher temperature so captions vary between runs.
+    client = _get_groq_client()
+    response = client.chat.completions.create(
+        model=_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=1.0,
+    )
+    return response.choices[0].message.content

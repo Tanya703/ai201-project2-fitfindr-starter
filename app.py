@@ -43,8 +43,41 @@ def handle_query(user_query: str, wardrobe_choice: str) -> tuple[str, str, str]:
            string and return it along with session["outfit_suggestion"] and
            session["fit_card"].
     """
-    # TODO: implement this function
-    return "Agent not yet implemented.", "", ""
+    # Step 1 — Guard against an empty query.
+    if not user_query or not user_query.strip():
+        return "Please enter what you're looking for.", "", ""
+
+    # Step 2 — Select the wardrobe based on the radio choice.
+    if wardrobe_choice == "Empty wardrobe (new user)":
+        wardrobe = get_empty_wardrobe()
+    else:
+        wardrobe = get_example_wardrobe()
+
+    # Step 3 — Run the agent.
+    session = run_agent(user_query, wardrobe)
+
+    # Step 4 — On error, show it in the first panel; leave the others empty.
+    if session["error"]:
+        return session["error"], "", ""
+
+    # Step 5 — Otherwise format the top listing and return all three panels.
+    listing_text = _format_listing(session["selected_item"])
+    return listing_text, session["outfit_suggestion"], session["fit_card"]
+
+
+def _format_listing(item: dict) -> str:
+    """Format a listing dict into a readable multi-line string for the UI panel."""
+    lines = [
+        item["title"],
+        f"${item['price']:.2f} · {item['platform']}",
+        f"Size: {item['size']} · Condition: {item['condition']}",
+        f"Style: {', '.join(item['style_tags'])}",
+        "",
+        item["description"],
+    ]
+    if item.get("brand"):
+        lines.insert(2, f"Brand: {item['brand']}")
+    return "\n".join(lines)
 
 
 # ── interface ─────────────────────────────────────────────────────────────────
